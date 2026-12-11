@@ -13,6 +13,9 @@ class Expense(Base):
     amount = Column(Float, nullable=False)
     currency = Column(String(255), nullable=False)
     spent_date = Column(DateTime, nullable=False)
+    import_fingerprint = Column(String(32), nullable=True, index=True)
+    source_bank = Column(String(20), nullable=True)
+    source_ref = Column(String(100), nullable=True)
 
 
 class ExpenseCategory(Base):

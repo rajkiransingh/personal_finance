@@ -9,6 +9,7 @@ ${PROJECT_DIR}=    ${CURDIR}
 ${DOCKER_COMPOSE_INFRA}=    ${PROJECT_DIR}/docker-compose.infra.yml
 ${DOCKER_COMPOSE_APP}=    ${PROJECT_DIR}/docker-compose.app.yml
 ${DB_CONTAINER}=    database
+${BACKEND_CONTAINER}=    mera_paisa
 ${SCHEDULER_CONTAINER}=    scheduler
 ${FRONTEND_CONTAINER}=    personal_finance_frontend
 ${VOLUME_NAME}=    personal_finance_data_volume
@@ -261,17 +262,16 @@ Check Frontend
     ...    ELSE    Log To Console    Frontend is accessible at http://localhost:${frontend_port}
 
 
-Run Auth Schema Migration
-    [Documentation]    Apply the idempotent multi-user schema and seed the first admin.
-    ...    Safe to run on every start: it only adds missing columns/tables and
-    ...    never overwrites passwords, roles or household choices.
-    ${python}=    Set Variable    ${PROJECT_DIR}/.venv/bin/python
-    ${venv_ready}=    Run Keyword And Return Status    OperatingSystem.File Should Exist    ${python}
-    Run Keyword If    not ${venv_ready}    Fail    Missing .venv/bin/python. Create the virtual environment and install requirements.txt before starting the app.
-    ${result}=    Run Process    ${python} ${PROJECT_DIR}/scripts/migrate_auth_schema.py    shell=True    cwd=${PROJECT_DIR}
-    Log To Console    ${result.stdout.strip()}
-    Run Keyword If    ${result.rc} != 0    Fail    Auth schema migration failed: ${result.stderr}
-    Log To Console    Auth schema is up to date.
+Run Schema Migrations
+    [Documentation]    Apply auth and import schema migrations inside the backend container.
+    ...    MySQL is only reachable on the Docker network, so host-side Python
+    ...    cannot connect. Both migrations are idempotent and safe on every start.
+    FOR    ${script}    IN    scripts/migrate_auth_schema.py    scripts/migrate_import_schema.py
+        ${result}=    Run Process    docker exec -i ${BACKEND_CONTAINER} python /app/${script}    shell=True
+        Log To Console    ${result.stdout.strip()}
+        Run Keyword If    ${result.rc} != 0    Fail    Migration failed: ${script} - ${result.stderr}
+    END
+    Log To Console    Database migrations are up to date.
 
 
 *** Tasks ***
@@ -305,11 +305,11 @@ Start Personal Finance Application
     Log To Console    [9/11] Restoring database sequencing (only when empty)...
     Check If Latest Database Backup Exists
 
-    Log To Console    [10/11] Applying auth schema migration...
-    Run Auth Schema Migration
-
-    Log To Console    [11/11] Starting Application...
+    Log To Console    [10/11] Starting Application...
     Start App Containers
+
+    Log To Console    [11/11] Applying database migrations...
+    Run Schema Migrations
 
     Log To Console    [FINAL] Verification...
     Check Backup Script

@@ -11,7 +11,9 @@ class IncomeBase(BaseModel):
 
 
 class IncomeCreate(IncomeBase):
-    pass
+    import_fingerprint: str | None = None
+    source_bank: str | None = None
+    source_ref: str | None = None
 
 
 class IncomeUpdate(BaseModel):

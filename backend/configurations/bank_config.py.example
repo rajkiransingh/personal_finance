@@ -6,6 +6,8 @@ BANK_MAPPINGS = {
         "debit": "Withdrawal Amt.",
         "credit": "Deposit Amt.",
         "date_format": "%d/%m/%y",
+        "layout": "fixed",
+        "footer_markers": ["********", "STATEMENT SUMMARY", "End Of Statement"],
     },
     "ipko": {
         "date": "Data operacji",
@@ -29,11 +31,13 @@ BANK_MAPPINGS = {
         "date_format": "%Y-%m-%d",
     },
     "axis": {
-        "date": "Transaction Date",
-        "description": "Particulars",
-        "debit": "Debit",
-        "credit": "Credit",
+        "date": "Tran Date",
+        "description": "PARTICULARS",
+        "debit": "DR",
+        "credit": "CR",
         "date_format": "%d-%m-%Y",
+        "header_markers": ["Tran Date", "PARTICULARS"],
+        "footer_markers": ["Unless the constituent notifies"],
     },
     "revolut": {
         "date": "Started Date",
@@ -43,7 +47,7 @@ BANK_MAPPINGS = {
         "currency": "Currency",
         "date_format": "%Y-%m-%d %H:%M:%S",
     },
-    "SBI": {
+    "sbi": {
         "date": "Started Date",
         "description": "Description",
         "amount": "Amount",
@@ -82,10 +86,10 @@ CATEGORY_RULES = {
 }
 
 INCOME_SOURCE_RULES = {
-    1: ["salary"],
+    1: [],
     2: [],
     3: [],
-    4: ["dividend"],
+    4: [],
     5: [],
     6: [],
     7: [],
@@ -94,9 +98,27 @@ INCOME_SOURCE_RULES = {
     10: [],
     11: [],
     12: [],
-    13: ["tax", "refund"],
+    13: [],
     14: [],
 }
 
 DEFAULT_INCOME_SOURCE_ID = 14
 DEFAULT_CATEGORY_ID = 12
+
+# Debits to these counterparties are proposed as investments, not expenses.
+# Keys are investment_category.id (2 = Indian Stock, 5 = Mutual Fund,
+# 8 = US Stocks). The preview must still collect the exact instrument.
+INVESTMENT_RULES = {
+    2: [],
+    5: [],
+    8: [],
+}
+
+CREDIT_OVERRIDE_KEYWORDS = []
+INVESTMENT_OVERRIDE_KEYWORDS = []
+
+INVESTMENT_DEFAULTS = {
+    2: {"investment_type_id": 2, "region_id": 1},
+    5: {"investment_type_id": 5, "region_id": 1},
+    8: {"investment_type_id": 8, "region_id": 3},
+}

@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import io
 import logging
 import re
@@ -12,11 +13,21 @@ from backend.configurations.bank_config import (
     DEFAULT_CATEGORY_ID,
     INCOME_SOURCE_RULES,
     DEFAULT_INCOME_SOURCE_ID,
+    CREDIT_OVERRIDE_KEYWORDS,
+    INVESTMENT_DEFAULTS,
+    INVESTMENT_OVERRIDE_KEYWORDS,
+    INVESTMENT_RULES,
 )
 from backend.schemas.expense_schema import ExpenseCreate
 from backend.schemas.income_schema import IncomeCreate
+from backend.schemas.investments.common import InvestmentBase
+from backend.schemas.investments.mutual_fund_schema import MutualFundInvestmentCreate
+from backend.schemas.investments.stock_schema import StockInvestmentCreate
 from backend.services.expense_services import create_expense
 from backend.services.income_services import create_income
+from backend.services.investments.mutual_fund import create_mutual_fund
+from backend.services.investments.stock import create_stock
+from backend.summarizing import update_mutual_fund_summary, update_stock_summary
 from utilities.common.app_config import config
 
 logger = config.setup_logger("backend.services.transaction_import")
@@ -138,6 +149,147 @@ def decode_file(file_content: bytes) -> str:
     return file_content.decode("utf-8", errors="replace")
 
 
+def parse_date_strict(date_str: str, fmt: str) -> datetime:
+    """Parse a statement date; unlike parse_date(), never invent today's date."""
+    cleaned = (date_str or "").strip()
+    if not cleaned:
+        raise ValueError("Missing transaction date")
+    return datetime.strptime(cleaned, fmt)
+
+
+def normalize_text(value: str) -> str:
+    return re.sub(r"\s+", " ", (value or "").strip()).lower()
+
+
+def transaction_fingerprint(
+    bank: str, txn_date: str, description: str, amount: float,
+    is_credit: bool, reference: str = "",
+) -> str:
+    """Stable key used to reject duplicate imports of the same statement row."""
+    raw = "|".join(
+        [
+            bank.lower(),
+            txn_date,
+            f"{abs(float(amount)):.2f}",
+            "C" if is_credit else "D",
+            normalize_text(description)[:120],
+            normalize_text(reference)[:60],
+        ]
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def classify_transaction(description: str, is_credit: bool):
+    """Propose a row kind and, for investments, an investment category id."""
+    text = normalize_text(description)
+    if any(keyword in text for keyword in CREDIT_OVERRIDE_KEYWORDS):
+        return "income", None
+
+    def investment_type():
+        for type_id, keywords in INVESTMENT_RULES.items():
+            if any(keyword in text for keyword in keywords):
+                return type_id
+        return None
+
+    # A few exports place a genuine investment debit in the CR column.
+    if any(keyword in text for keyword in INVESTMENT_OVERRIDE_KEYWORDS):
+        return "investment", investment_type() or 5
+    if not is_credit:
+        type_id = investment_type()
+        if type_id is not None:
+            return "investment", type_id
+    return ("income", None) if is_credit else ("expense", None)
+
+
+def find_header_and_rows(decoded_file: str, delimiter: str, mapping: dict):
+    """Skip bank preambles/footers and return the real header plus data lines.
+
+    Poland-origin statements (IPKO, Alior, Millennium, Revolut) start with the
+    header on line 1. Axis puts a 19-line address block before the real header
+    and a long disclaimer after the last transaction.
+    """
+    lines = decoded_file.splitlines()
+    start = 0
+    markers = mapping.get("header_markers") or []
+    if markers:
+        for index, line in enumerate(lines):
+            if all(marker.lower() in line.lower() for marker in markers):
+                start = index
+                break
+        else:
+            raise ValueError(
+                "Could not find the statement header. Expected columns: "
+                + ", ".join(markers)
+            )
+
+    header_line = lines[start]
+    raw_headers = next(csv.reader([header_line], delimiter=delimiter))
+    headers = []
+    seen = {}
+    extra_index = 1
+    for raw in raw_headers:
+        name = raw.strip()
+        if not name:
+            name = f"__extra_{extra_index}"
+            extra_index += 1
+        if name in seen:
+            seen[name] += 1
+            name = f"{name}_{seen[name]}"
+        else:
+            seen[name] = 1
+        headers.append(name)
+
+    data_lines = []
+    footers = [marker.lower() for marker in mapping.get("footer_markers", [])]
+    for line in lines[start + 1:]:
+        if any(marker in line.lower() for marker in footers):
+            break
+        data_lines.append(line)
+    return headers, "\n".join(data_lines)
+
+
+def build_preview_row(
+    bank: str,
+    txn_date: datetime,
+    description: str,
+    amount: float,
+    is_credit: bool,
+    currency: str,
+    reference: str = "",
+) -> dict:
+    kind, investment_type_id = classify_transaction(description, is_credit)
+    row = {
+        "date": txn_date.strftime("%Y-%m-%d"),
+        "description": normalize_text(description),
+        "amount": abs(float(amount)),
+        "currency": currency,
+        "type": "income" if is_credit else "expense",
+        "kind": kind,
+        "category_id": None if is_credit else determine_category(description),
+        "source_id": determine_income_source(description) if is_credit else None,
+        "reference": reference,
+        "fingerprint": transaction_fingerprint(
+            bank, txn_date.strftime("%Y-%m-%d"), description, amount,
+            is_credit, reference
+        ),
+    }
+    if investment_type_id is not None:
+        defaults = INVESTMENT_DEFAULTS.get(investment_type_id, {})
+        row.update(
+            {
+                "investment_type_id": defaults.get("investment_type_id"),
+                "region_id": defaults.get("region_id", 1),
+                "investment_kind": "stock" if investment_type_id in (2, 8) else "mutual_fund",
+                "transaction_type": "BUY",
+                "initial_price": None,
+                "quantity": None,
+                "symbol": None,
+                "instrument_name": None,
+            }
+        )
+    return row
+
+
 def preview_csv_import(
         file_content: bytes,
         bank_name: str,
@@ -169,7 +321,7 @@ def preview_csv_import(
         if ";" in first_line and first_line.count(";") > first_line.count(",")
         else ","
     )
-    headers, remaining_csv = normalize_headers(decoded_file, delimiter)
+    headers, remaining_csv = find_header_and_rows(decoded_file, delimiter, mapping)
 
     csv_reader = csv.DictReader(
         io.StringIO(remaining_csv), fieldnames=headers, delimiter=delimiter
@@ -185,7 +337,7 @@ def preview_csv_import(
             # Parse Date
             date_col = mapping["date"]
             date_fmt = mapping.get("date_format")
-            txn_date = parse_date(row.get(date_col, ""), date_fmt)
+            txn_date = parse_date_strict(row.get(date_col, ""), date_fmt)
 
             # Parse Description
             desc_col = mapping.get("description")
@@ -225,28 +377,15 @@ def preview_csv_import(
                     is_credit = False
                     amount = abs(amount)
 
-            # Propose Category/Source
-            category_id = None
-            source_id = None
-
-            if is_credit:
-                source_id = determine_income_source(full_description)
-            else:
-                category_id = determine_category(full_description)
-
-            preview_data.append(
-                {
-                    "date": txn_date.strftime("%Y-%m-%d"),
-                    "description": full_description,
-                    "amount": amount,
-                    "currency": currency,
-                    "type": "income" if is_credit else "expense",
-                    "category_id": category_id,
-                    "source_id": source_id,
-                    # Helper for frontend to know which field to show
-                    "original_row": row,
-                }
+            reference = (row.get("CHQNO") or "").strip()
+            if reference in ("-", ""):
+                reference = ""
+            preview_row = build_preview_row(
+                bank_name, txn_date, full_description, amount, is_credit,
+                currency, reference
             )
+            preview_row["original_row"] = row
+            preview_data.append(preview_row)
 
         except Exception as e:
             logger.error(f"Error parsing row for preview: {e}")
@@ -255,68 +394,68 @@ def preview_csv_import(
     return preview_data
 
 
-def parse_hdfc_txt(decoded_file: str, currency: str) -> list[dict]:
-    lines = decoded_file.splitlines()
-    preview_data = []
-    current_txn = None
+def parse_hdfc_txt(decoded_file: str, currency: str, bank: str = "hdfc") -> list[dict]:
+    """Parse HDFC's fixed-width text statements, including wrapped narration."""
+    mapping = BANK_MAPPINGS.get(bank, {})
+    footers = [
+        marker.lower()
+        for marker in mapping.get("footer_markers", ["********", "STATEMENT SUMMARY", "End Of Statement"])
+    ]
     date_pattern = re.compile(r"^\d{2}/\d{2}/\d{2}\s")
+    preview_data = []
+    current = None
 
-    for line in lines:
-        if "********" in line or "STATEMENT SUMMARY" in line or "End Of Statement" in line:
+    for line in decoded_file.splitlines():
+        if any(marker in line.lower() for marker in footers):
             break
-            
+
         if date_pattern.match(line):
-            if current_txn:
-                preview_data.append(current_txn)
-                
+            if current:
+                preview_data.append(current)
             date_str = line[0:8].strip()
             narration = line[10:52].strip()
             withdrawal = line[80:100].strip().replace(",", "")
             deposit = line[100:120].strip().replace(",", "")
-            
-            amt = 0.0
+            amount = 0.0
             is_credit = False
             if deposit:
-                amt = abs(float(deposit))
+                amount = abs(float(deposit))
                 is_credit = True
             elif withdrawal:
-                amt = abs(float(withdrawal))
-                is_credit = False
-                
-            try:
-                txn_date = datetime.strptime(date_str, "%d/%m/%y")
-            except ValueError:
-                txn_date = datetime.now()
-                
-            current_txn = {
-                "_date_obj": txn_date,
-                "date": txn_date.strftime("%Y-%m-%d"),
-                "description": narration,
-                "amount": amt,
-                "currency": currency,
-                "type": "income" if is_credit else "expense",
-                "original_row": {"raw_line": line.strip()},
+                amount = abs(float(withdrawal))
+            txn_date = parse_date_strict(date_str, "%d/%m/%y")
+            current = {
+                "_date": txn_date,
+                "_narration": narration,
+                "_amount": amount,
+                "_credit": is_credit,
+                "_ref": line[52:80].strip(),
+                "_raw": line.strip(),
             }
-        elif current_txn and len(line) > 10 and line[10:52].strip():
-            extra_narration = line[10:52].strip()
-            if extra_narration:
-                current_txn["description"] += " " + extra_narration
-                current_txn["original_row"]["raw_line"] += " " + extra_narration
-                
-    if current_txn:
-        preview_data.append(current_txn)
-        
-    for txn in preview_data:
-        full_description = txn["description"]
-        if txn["type"] == "income":
-            txn["source_id"] = determine_income_source(full_description)
-            txn["category_id"] = None
-        else:
-            txn["category_id"] = determine_category(full_description)
-            txn["source_id"] = None
-        del txn["_date_obj"]
+        elif current and len(line) > 10 and line[10:52].strip():
+            extra = line[10:52].strip()
+            current["_narration"] += " " + extra
+            current["_raw"] += " " + extra
 
-    return preview_data
+    if current:
+        preview_data.append(current)
+
+    result = []
+    for txn in preview_data:
+        description = normalize_text(txn["_narration"])
+        reference = txn["_ref"] if txn["_ref"] not in ("-", "") else ""
+        row = build_preview_row(
+            bank,
+            txn["_date"],
+            description,
+            txn["_amount"],
+            txn["_credit"],
+            currency,
+            reference,
+        )
+        row["original_row"] = {"raw_line": txn["_raw"]}
+        result.append(row)
+    return result
 
 
 def update_category_rules_file(updates: list[dict]):
@@ -427,72 +566,199 @@ def update_category_rules_file(updates: list[dict]):
             f.write("Restart required due to config update.")
 
 
+def _currency_id(code: str) -> int:
+    return {"INR": 1, "PLN": 2, "USD": 3}.get((code or "INR").upper(), 1)
+
+
+def _already_imported(db: Session, kind: str, user_id: int, fingerprint: str | None) -> bool:
+    if not fingerprint:
+        return False
+    from backend.models.earnings.income import Income
+    from backend.models.investments.mutual_fund import MutualFundInvestment
+    from backend.models.investments.stock import StockInvestment
+    from backend.models.spendings.expense import Expense
+
+    if kind == "income":
+        return (
+            db.query(Income)
+            .filter(Income.user_id == user_id, Income.import_fingerprint == fingerprint)
+            .first()
+            is not None
+        )
+    if kind == "expense":
+        return (
+            db.query(Expense)
+            .filter(Expense.user_id == user_id, Expense.import_fingerprint == fingerprint)
+            .first()
+            is not None
+        )
+    for model, owner in (
+        (StockInvestment, StockInvestment.investor),
+        (MutualFundInvestment, MutualFundInvestment.investor),
+    ):
+        if (
+            db.query(model)
+            .filter(owner == user_id, model.import_fingerprint == fingerprint)
+            .first()
+            is not None
+        ):
+            return True
+    return False
+
+
+def _create_investment(db: Session, user_id: int, txn: dict, t_date: datetime, bank_name: str | None = None):
+    kind = (txn.get("investment_kind") or "").lower()
+    symbol = (txn.get("symbol") or "").strip()
+    name = (txn.get("instrument_name") or "").strip()
+    price = txn.get("initial_price")
+    quantity = txn.get("quantity")
+    amount = abs(float(txn["amount"]))
+
+    if kind not in ("stock", "mutual_fund"):
+        raise ValueError("Choose an instrument type (stock or mutual fund)")
+    if not symbol or not name:
+        raise ValueError("Choose an instrument with a symbol and a name")
+    if price is None or float(price) <= 0:
+        raise ValueError("Enter the price per unit")
+    if quantity is None or float(quantity) <= 0:
+        raise ValueError("Enter the quantity")
+    if amount <= 0:
+        raise ValueError("Amount must be greater than zero")
+
+    currency_id = _currency_id(txn.get("currency", "INR"))
+    type_id = txn.get("investment_type_id") or (2 if kind == "stock" else 5)
+    region_id = txn.get("region_id") or 1
+    transaction_type = (txn.get("transaction_type") or "BUY").upper()
+
+    if kind == "stock":
+        data = StockInvestmentCreate(
+            investor=user_id,
+            currency_id=currency_id,
+            region_id=region_id,
+            investment_type_id=int(type_id),
+            investment_subcategory_id=None,
+            transaction_type=transaction_type,
+            total_invested_amount=amount,
+            investment_date=t_date,
+            stock_symbol=symbol,
+            stock_name=name,
+            initial_price_per_stock=float(price),
+            stock_quantity=float(quantity),
+            dividend_paying=bool(txn.get("dividend_paying") or False),
+        )
+        created = create_stock(db, data)
+        update_stock_summary.update(db, data)
+    else:
+        data = MutualFundInvestmentCreate(
+            investor=user_id,
+            currency_id=currency_id,
+            region_id=region_id,
+            investment_type_id=int(type_id),
+            investment_subcategory_id=None,
+            transaction_type=transaction_type,
+            total_invested_amount=amount,
+            investment_date=t_date,
+            scheme_code=symbol,
+            fund_name=name,
+            initial_price_per_unit=float(price),
+            unit_quantity=float(quantity),
+        )
+        created = create_mutual_fund(db, data)
+        update_mutual_fund_summary.update(db, data)
+
+    created.import_fingerprint = txn.get("fingerprint")
+    created.source_bank = bank_name or txn.get("source_bank")
+    created.source_ref = txn.get("reference")
+    db.commit()
+    return created
+
+
 def confirm_import_and_learn(
-        db: Session,
-        user_id: int,
-        transactions: list[dict],
-):
+    db: Session,
+    user_id: int,
+    transactions: list[dict],
+    bank_name: str | None = None,
+) -> dict:
+    """Save valid rows and return the invalid ones for another preview pass.
+
+    A validation failure on one row never rolls back the rows that were valid.
     """
-    Saves confirmed transactions and learns new rules.
-    transactions: list of dicts with 'date', 'amount', 'type', 'category_id', 'source_id', 'description'
-    """
-    count = 0
+    processed = 0
+    failures = []
     updates_to_learn = []
 
+    seen = set()
     for txn in transactions:
-        amount = abs(float(txn["amount"]))
-        currency = txn.get("currency", "INR")
-        # Parse date if it's string
-        t_date = txn["date"]
-        if isinstance(t_date, str):
-            t_date = datetime.strptime(t_date, "%Y-%m-%d")
+        row = dict(txn)
+        try:
+            amount = abs(float(row["amount"]))
+            currency = row.get("currency", "INR")
+            t_date = row["date"]
+            if isinstance(t_date, str):
+                t_date = datetime.strptime(t_date, "%Y-%m-%d")
 
-        if txn["type"] == "income":
-            inc = IncomeCreate(
-                user_id=user_id,
-                source_id=txn.get("source_id", DEFAULT_INCOME_SOURCE_ID),
-                amount=amount,
-                currency=currency,
-                earned_date=t_date,
-            )
-            create_income(db, inc)
+            kind = (row.get("kind") or row.get("type") or "expense").lower()
+            if kind not in ("income", "expense", "investment"):
+                raise ValueError(f"Unknown transaction type: {kind}")
 
-            # Learn?
-            # We need to know if this was a manual override.
-            # Ideally frontend sends a flag, or we re-check current rule.
-            # simpler heuristic: Check if current rules would predict this.
-            # usage: "learn_keyword": "zomato" (optional field from frontend)
-            if txn.get("learn_keyword"):
-                updates_to_learn.append(
-                    {
-                        "type": "source",
-                        "id": txn["source_id"],
-                        "keyword": txn["learn_keyword"],
-                    }
+            fingerprint = row.get("fingerprint")
+            if fingerprint and fingerprint in seen:
+                raise ValueError("Duplicate row in this upload")
+            if fingerprint:
+                seen.add(fingerprint)
+            if _already_imported(db, kind, user_id, fingerprint):
+                raise ValueError("Already imported from this statement")
+
+            if kind == "income":
+                source_id = row.get("source_id") or DEFAULT_INCOME_SOURCE_ID
+                inc = IncomeCreate(
+                    user_id=user_id,
+                    source_id=int(source_id),
+                    amount=amount,
+                    currency=currency,
+                    earned_date=t_date,
+                    import_fingerprint=fingerprint,
+                    source_bank=bank_name,
+                    source_ref=row.get("reference"),
                 )
-
-        else:
-            exp = ExpenseCreate(
-                user_id=user_id,
-                category_id=txn.get("category_id", DEFAULT_CATEGORY_ID),
-                amount=amount,
-                currency=currency,
-                spent_date=t_date,
-            )
-            create_expense(db, exp)
-
-            if txn.get("learn_keyword"):
-                updates_to_learn.append(
-                    {
-                        "type": "category",
-                        "id": txn["category_id"],
-                        "keyword": txn["learn_keyword"],
-                    }
+                create_income(db, inc)
+                if row.get("learn_keyword"):
+                    updates_to_learn.append(
+                        {"type": "source", "id": int(source_id),
+                         "keyword": row["learn_keyword"]}
+                    )
+            elif kind == "expense":
+                category_id = row.get("category_id") or DEFAULT_CATEGORY_ID
+                exp = ExpenseCreate(
+                    user_id=user_id,
+                    category_id=int(category_id),
+                    amount=amount,
+                    currency=currency,
+                    spent_date=t_date,
+                    import_fingerprint=fingerprint,
+                    source_bank=bank_name,
+                    source_ref=row.get("reference"),
                 )
+                create_expense(db, exp)
+                if row.get("learn_keyword"):
+                    updates_to_learn.append(
+                        {"type": "category", "id": int(category_id),
+                         "keyword": row["learn_keyword"]}
+                    )
+            else:
+                _create_investment(db, user_id, row, t_date, bank_name)
 
-        count += 1
+            processed += 1
+        except Exception as exc:
+            logger.warning(f"Import row rejected: {exc}")
+            failures.append({"row": row, "error": str(exc)})
 
     if updates_to_learn:
         update_category_rules_file(updates_to_learn)
 
-    return {"status": "success", "processed": count, "learned": len(updates_to_learn)}
+    return {
+        "status": "partial" if failures else "success",
+        "processed": processed,
+        "failed": failures,
+        "learned": len(updates_to_learn),
+    }
