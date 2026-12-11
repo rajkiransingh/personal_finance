@@ -78,6 +78,7 @@ export default function TransactionsPage() {
   });
   const [availableBanks, setAvailableBanks] = useState<string[]>([]);
   const [previewData, setPreviewData] = useState<any[]>([]);
+  const [importMessage, setImportMessage] = useState("");
   const [mutualFundSummary, setMutualFundSummary] = useState<any[]>([]);
 
   // Map endpoints for investment types -> endpoint
@@ -147,12 +148,12 @@ useEffect(() => {
   setCurrentPage(1);
   fetchRecent();
 
-  if (activeTab === 'investment') {
-      apiFetch("/api/summary/mutual-funds")
-        .then(res => res.json())
-        .then(data => setMutualFundSummary(data))
-        .catch(err => console.error("Failed to fetch mutual fund summary", err));
-  }
+  // Load both instrument lists unconditionally: the import modal can be opened
+  // from any tab and needs them for investment rows.
+  apiFetch("/api/summary/mutual-funds")
+    .then(res => res.json())
+    .then(data => setMutualFundSummary(data))
+    .catch(err => console.error("Failed to fetch mutual fund summary", err));
     // Fetch Stock Summaries for Autocomplete
     apiFetch("/api/summary/stocks")
       .then(res => res.json())
@@ -1459,7 +1460,7 @@ function formatAmount(amount: any, currency?: string) {
       {/* Import Modal */}
       {showImportModal && (
           <div className="fixed inset-0 z-[400] flex items-start justify-center overflow-y-auto bg-[color-mix(in_oklab,var(--color-ink)_55%,transparent)] p-4 backdrop-blur-[2px] sm:items-center">
-              <div className="card relative my-8 w-full max-w-4xl p-6 sm:p-8">
+              <div className="card relative my-8 w-full max-w-6xl p-6 sm:p-8">
                   <button
                       onClick={() => {
                           setShowImportModal(false);
@@ -1550,7 +1551,8 @@ function formatAmount(amount: any, currency?: string) {
                                           const data = await res.json();
                                           if(!res.ok) throw new Error(data.detail || "Preview failed");
 
-                                          setPreviewData(data); // Move to Step 2
+                                          setPreviewData(data.map((row: any) => ({ ...row, kind: row.kind || row.type })));
+                                   setImportMessage("");
 
                                       } catch (err: any) {
                                           alert("Error: " + err.message);
@@ -1565,82 +1567,168 @@ function formatAmount(amount: any, currency?: string) {
                   ) : (
                       // STEP 2: PREVIEW TABLE
                       <div className="space-y-4">
+                          {importMessage && (
+                              <p className="rounded-[var(--radius-control)] bg-[var(--color-well)] px-3 py-2 text-[length:var(--text-sm)] font-semibold text-[var(--color-ink)]">
+                                  {importMessage}
+                              </p>
+                          )}
                           <div className="max-h-[60vh] overflow-x-auto rounded-[var(--radius-panel)] border border-[var(--color-edge)]">
-                              <table className="w-full text-xs sm:text-sm text-left">
+                              <table className="w-full min-w-[1080px] text-xs sm:text-sm text-left">
                                   <thead className="sticky top-0 z-10 bg-[var(--color-well)] text-[length:var(--text-xs)] font-semibold text-[var(--color-muted)]">
                                       <tr>
-                                          <th className="px-4 py-3">Date</th>
-                                          <th className="px-4 py-3">Description</th>
-                                          <th className="px-4 py-3 text-right">Amount</th>
-                                          <th className="px-4 py-3">Type</th>
-                                          <th className="px-4 py-3 w-1/4">Category / Source</th>
-                                          <th className="px-4 py-3 text-center">Action</th>
+                                          <th className="px-3 py-3">Date</th>
+                                          <th className="px-3 py-3">Description</th>
+                                          <th className="px-3 py-3 text-right">Amount</th>
+                                          <th className="px-3 py-3">Type</th>
+                                          <th className="px-3 py-3 w-1/2">Category / Source / Instrument</th>
+                                          <th className="px-3 py-3 text-center">Action</th>
                                       </tr>
                                   </thead>
                                   <tbody className="font-medium">
-                                      {previewData.map((txn, idx) => (
+                                      {previewData.map((txn, idx) => {
+                                          const kind = txn.kind || txn.type;
+                                          const update = (patch: any) => {
+                                              const next = [...previewData];
+                                              next[idx] = { ...next[idx], ...patch };
+                                              setPreviewData(next);
+                                          };
+                                          const instruments = kind === 'investment' && txn.investment_kind === 'mutual_fund'
+                                              ? mutualFundSummary
+                                              : stockSummaries;
+                                          return (
                                           <tr key={idx} className={`border-b border-[var(--color-rule)] last:border-b-0 hover:bg-[var(--color-well)] ${txn.ignore ? 'opacity-45' : ''}`}>
-                                              <td className="whitespace-nowrap px-4 py-2.5 tabular-nums text-[var(--color-ink-2)]">{txn.date}</td>
-                                              <td className="max-w-xs truncate px-4 py-2.5 text-[var(--color-ink)]" title={txn.description}>{txn.description}</td>
-                                              <td className={`px-4 py-2.5 text-right font-semibold tabular-nums ${txn.type === 'income' ? 'text-[var(--color-success-text)]' : 'text-[var(--color-danger-text)]'}`}>
-                                                  {txn.amount} {txn.currency}
-                                              </td>
-                                              <td className="px-4 py-2.5 capitalize text-[var(--color-ink-2)]">{txn.type}</td>
-                                              <td className="px-4 py-2.5">
-                                                  {txn.type === 'income' ? (
-                                                      <select
-                                                          value={txn.source_id || ""}
-                                                          disabled={txn.ignore}
-                                                          onChange={(e) => {
-                                                              const newVal = Number(e.target.value);
-                                                              const newData = [...previewData];
-                                                              newData[idx].source_id = newVal;
-                                                              newData[idx].learn_keyword = txn.description;
-                                                              setPreviewData(newData);
-                                                          }}
-                                                          className="field field-sm"
-                                                      >
-                                                          {incomeSources.map(s => <option key={s.income_source_id} value={s.income_source_id}>{s.name}</option>)}
-                                                      </select>
-                                                  ) : (
-                                                      <select
-                                                          value={txn.category_id || ""}
-                                                          disabled={txn.ignore}
-                                                          onChange={(e) => {
-                                                              const newVal = Number(e.target.value);
-                                                              const newData = [...previewData];
-                                                              newData[idx].category_id = newVal;
-                                                              newData[idx].learn_keyword = txn.description;
-                                                              setPreviewData(newData);
-                                                          }}
-                                                          className="field field-sm"
-                                                      >
-                                                          {expenseCategories.map(c => <option key={c.expense_category_id} value={c.expense_category_id}>{c.name}</option>)}
-                                                      </select>
+                                              <td className="whitespace-nowrap px-3 py-2.5 tabular-nums text-[var(--color-ink-2)]">{txn.date}</td>
+                                              <td className="max-w-[220px] truncate px-3 py-2.5 text-[var(--color-ink)]" title={txn.description}>
+                                                  {txn.description}
+                                                  {txn.error && (
+                                                      <span className="block text-[length:var(--text-xs)] font-semibold text-[var(--color-danger-text)]">{txn.error}</span>
                                                   )}
                                               </td>
-                                              <td className="px-4 py-2.5 text-center">
+                                              <td className="px-3 py-2.5 text-right font-semibold tabular-nums text-[var(--color-ink)]">
+                                                  {txn.amount} {txn.currency}
+                                              </td>
+                                              <td className="px-3 py-2.5">
+                                                  <select
+                                                      className="field field-sm"
+                                                      value={kind}
+                                                      disabled={txn.ignore}
+                                                      onChange={(e) => {
+                                                          const nextKind = e.target.value;
+                                                          update({
+                                                              kind: nextKind,
+                                                              type: nextKind === 'investment' ? 'expense' : nextKind,
+                                                              investment_kind: nextKind === 'investment' ? (txn.investment_kind || 'stock') : undefined,
+                                                          });
+                                                      }}
+                                                  >
+                                                      <option value="income">Income</option>
+                                                      <option value="expense">Expense</option>
+                                                      <option value="investment">Investment</option>
+                                                  </select>
+                                              </td>
+                                              <td className="px-3 py-2.5">
+                                                  {kind === 'income' && (
+                                                      <select
+                                                          className="field field-sm"
+                                                          value={txn.source_id || ''}
+                                                          disabled={txn.ignore}
+                                                          onChange={(e) => update({ source_id: Number(e.target.value), learn_keyword: txn.description })}
+                                                      >
+                                                          {incomeSources.map(src => <option key={src.income_source_id} value={src.income_source_id}>{src.name}</option>)}
+                                                      </select>
+                                                  )}
+                                                  {kind === 'expense' && (
+                                                      <select
+                                                          className="field field-sm"
+                                                          value={txn.category_id || ''}
+                                                          disabled={txn.ignore}
+                                                          onChange={(e) => update({ category_id: Number(e.target.value), learn_keyword: txn.description })}
+                                                      >
+                                                          {expenseCategories.map(cat => <option key={cat.expense_category_id} value={cat.expense_category_id}>{cat.name}</option>)}
+                                                      </select>
+                                                  )}
+                                                  {kind === 'investment' && (
+                                                      <div className="flex flex-wrap items-center gap-1.5">
+                                                          <select
+                                                              className="field field-sm w-auto"
+                                                              value={txn.investment_kind || 'stock'}
+                                                              disabled={txn.ignore}
+                                                              onChange={(e) => update({
+                                                                  investment_kind: e.target.value,
+                                                                  investment_type_id: e.target.value === 'stock' ? 2 : 5,
+                                                                  symbol: '', instrument_name: '', initial_price: null, quantity: null,
+                                                              })}
+                                                          >
+                                                              <option value="stock">Stock</option>
+                                                              <option value="mutual_fund">Mutual fund</option>
+                                                          </select>
+                                                          <select
+                                                              className="field field-sm min-w-[280px]"
+                                                              value={txn.symbol || ''}
+                                                              disabled={txn.ignore}
+                                                              onChange={(e) => {
+                                                                  const pick = instruments.find((item: any) =>
+                                                                      (item.stock_symbol || item.scheme_code) === e.target.value
+                                                                  );
+                                                                  if (!pick) return;
+                                                                  const price = Number(pick.current_price_per_stock || pick.current_price_per_unit || pick.initial_price_per_stock || pick.initial_price_per_unit || 1);
+                                                                  update({
+                                                                      symbol: e.target.value,
+                                                                      instrument_name: pick.stock_name || pick.fund_name,
+                                                                      initial_price: price,
+                                                                      quantity: price > 0 ? Number((Number(txn.amount) / price).toFixed(4)) : null,
+                                                                  });
+                                                              }}
+                                                          >
+                                                              <option value="">Choose instrument…</option>
+                                                              {instruments.map((item: any, i: number) => (
+                                                                  <option key={i} value={item.stock_symbol || item.scheme_code}>
+                                                                      {item.stock_symbol || item.scheme_code} · {item.stock_name || item.fund_name}
+                                                                  </option>
+                                                              ))}
+                                                          </select>
+                                                          <input
+                                                              aria-label="Price per unit"
+                                                              className="field field-sm field-num"
+                                                              type="number"
+                                                              step="0.01"
+                                                              placeholder="Price"
+                                                              disabled={txn.ignore}
+                                                              value={txn.initial_price ?? ''}
+                                                              onChange={(e) => update({ initial_price: e.target.value === '' ? null : Number(e.target.value) })}
+                                                          />
+                                                          <input
+                                                              aria-label="Quantity"
+                                                              className="field field-sm field-num"
+                                                              type="number"
+                                                              step="0.0001"
+                                                              placeholder="Qty"
+                                                              disabled={txn.ignore}
+                                                              value={txn.quantity ?? ''}
+                                                              onChange={(e) => update({ quantity: e.target.value === '' ? null : Number(e.target.value) })}
+                                                          />
+                                                      </div>
+                                                  )}
+                                              </td>
+                                              <td className="px-3 py-2.5 text-center">
                                                   <button
                                                       title={txn.ignore ? "Include this transaction" : "Ignore this transaction"}
-                                                      onClick={() => {
-                                                          const newData = [...previewData];
-                                                          newData[idx].ignore = !newData[idx].ignore;
-                                                          setPreviewData(newData);
-                                                      }}
+                                                      onClick={() => update({ ignore: !txn.ignore })}
                                                       className={`btn btn-sm ${txn.ignore ? 'btn-secondary' : 'btn-danger'}`}
                                                   >
                                                       {txn.ignore ? "Include" : "Ignore"}
                                                   </button>
                                               </td>
                                           </tr>
-                                      ))}
+                                          );
+                                      })}
                                   </tbody>
                               </table>
                           </div>
 
                           <div className="flex items-center justify-between gap-3 border-t border-[var(--color-rule)] pt-4">
                               <button
-                                  onClick={() => setPreviewData([])} // Back to upload
+                                  onClick={() => { setPreviewData([]); setImportMessage(""); }}
                                   className="btn btn-secondary btn-sm"
                               >
                                   &larr; Back
@@ -1652,13 +1740,14 @@ function formatAmount(amount: any, currency?: string) {
                                       try {
                                           const finalTransactions = previewData.filter(t => !t.ignore);
                                           if (finalTransactions.length === 0) {
-                                              alert("No transactions to import!");
+                                              setImportMessage("No transactions to import.");
                                               setLoading(false);
                                               return;
                                           }
 
                                           const payload = {
                                               user_id: Number(importForm.user_id),
+                                              bank_name: importForm.bank_name,
                                               transactions: finalTransactions
                                           };
 
@@ -1671,16 +1760,21 @@ function formatAmount(amount: any, currency?: string) {
                                           const data = await res.json();
                                           if(!res.ok) throw new Error(data.detail || "Confirm failed");
 
-                                          alert(`Successfully imported ${data.processed} transactions!`);
-                                          if (data.learned > 0) {
-                                              alert(`Learned ${data.learned} new categorization rules.`);
-                                          }
-
-                                          setShowImportModal(false);
-                                          setPreviewData([]);
                                           fetchRecent();
+                                          if (data.failed?.length) {
+                                              setPreviewData(data.failed.map((item: any) => ({
+                                                  ...item.row,
+                                                  kind: item.row.kind || item.row.type,
+                                                  error: item.error,
+                                              })));
+                                              setImportMessage(`Saved ${data.processed} rows. ${data.failed.length} rows need attention before they can be saved.`);
+                                          } else {
+                                              setImportMessage(`Successfully imported ${data.processed} transactions.`);
+                                              setShowImportModal(false);
+                                              setPreviewData([]);
+                                          }
                                       } catch (err: any) {
-                                          alert("Error: " + err.message);
+                                          setImportMessage("Error: " + err.message);
                                       } finally {
                                           setLoading(false);
                                       }

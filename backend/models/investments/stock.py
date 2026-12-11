@@ -37,6 +37,9 @@ class StockInvestment(Base):
     return_on_investment = Column(Numeric(20, 8), nullable=True)
     xirr = Column(Numeric(20, 8), nullable=True)
     dividend_paying = Column(Boolean, nullable=False)
+    import_fingerprint = Column(String(32), nullable=True, index=True)
+    source_bank = Column(String(20), nullable=True)
+    source_ref = Column(String(100), nullable=True)
 
 
 class StockSummary(Base):

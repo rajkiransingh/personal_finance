@@ -26,7 +26,7 @@
   - [Port Overrides](#port-overrides)
   - [Strategy Configuration Files](#strategy-configuration-files)
 - [Database Backups & Migration](#database-backups--migration)
-  - [Auth Schema Migration](#auth-schema-migration)
+  - [Schema Migrations](#schema-migrations)
 - [Architecture](#architecture)
 - [Usage Guide](#usage-guide)
 - [Development (Running Locally Without Docker)](#development-running-locally-without-docker)
@@ -226,7 +226,7 @@ The script will automatically:
 6. Launch database and Redis containers
 7. Wait for MySQL to become fully ready
 8. Restore the latest backup **only if the database is empty**
-9. Run the idempotent auth schema migration (see [Auth Schema Migration](#auth-schema-migration))
+9. Run the auth and import schema migrations inside the backend container (see [Schema Migrations](#schema-migrations))
 10. Launch FastAPI backend and Next.js frontend
 11. Health check the frontend and report accessibility URLs
 
@@ -250,8 +250,9 @@ docker exec -it database mysqladmin ping -h localhost -u root -p${MYSQL_ROOT_PAS
 # (Replace with your actual backup filename)
 gunzip -c backup_config/db_backups/dbbackup_GOLDEN_*.sql.gz | docker exec -i database mysql -u root -p${MYSQL_ROOT_PASSWORD} personal_finance_db
 
-# 4. Apply the auth schema migration (safe to run every time)
-.venv/bin/python scripts/migrate_auth_schema.py
+# 4. Apply schema migrations inside the backend container (safe every time)
+docker exec -i mera_paisa python /app/scripts/migrate_auth_schema.py
+docker exec -i mera_paisa python /app/scripts/migrate_import_schema.py
 
 # 5. Start backend and frontend
 docker compose -f docker-compose.app.yml up -d
@@ -390,21 +391,23 @@ LATEST=$(ls -t backup_config/db_backups/dbbackup_*.sql.gz | head -1)
 cp "$LATEST" "backup_config/db_backups/dbbackup_GOLDEN_$(date +%Y%m%d).sql.gz"
 ```
 
-### Auth Schema Migration
+### Schema Migrations
 
-Multi-user support adds `email`, `password_hash`, `role`, `is_active`, `auth_provider` and related columns to `users`, plus three new tables: `households`, `household_members` and `user_preferences`. It also adds `liabilities.user_id` so loans can be owned by a specific user.
-
-The migration is applied **automatically by `robot start_application.robot`** (step 9). You can also run it directly at any time:
+Two idempotent migrations are applied automatically by `robot start_application.robot` (step 11), inside the backend container because MySQL is only reachable on the Docker network:
 
 ```bash
-source .venv/bin/activate
-.venv/bin/python scripts/migrate_auth_schema.py
+docker exec -i mera_paisa python /app/scripts/migrate_auth_schema.py
+docker exec -i mera_paisa python /app/scripts/migrate_import_schema.py
 ```
+
+**Auth migration** — multi-user support adds `email`, `password_hash`, `role`, `is_active`, `auth_provider` and related columns to `users`, plus three new tables: `households`, `household_members` and `user_preferences`. It also adds `liabilities.user_id` so loans can be owned by a specific user.
+
+**Import migration** — adds `import_fingerprint`, `source_bank` and `source_ref` to `income`, `expense`, `stock_investment` and `mutual_fund_investment` so imported rows can be recognised and not imported twice.
 
 Behaviour you should know:
 - It is **idempotent**: it only adds missing columns/tables and only seeds rows that do not exist. Re-running it does not reset passwords, roles, emails or household permissions you changed in the admin console.
 - When it creates accounts for the first time it prints a **one-time bootstrap password**. Save it — each user is forced to change it at first login.
-- It uses `localhost:3399` with `MYSQL_USER`/`MYSQL_PASSWORD` from `.env` when run on the host, and the `DATABASE_URL` host when run inside the backend container. Set `MIGRATION_DATABASE_URL` to override.
+- Both scripts use `DATABASE_URL` from the backend container. `MIGRATION_DATABASE_URL` can override it when running from the host with a published MySQL port.
 - After a restore from an old backup that predates multi-user support, run this before starting the UI; otherwise nobody can sign in.
 
 ---
@@ -472,10 +475,27 @@ Behaviour you should know:
 4. Click **Save**
 
 ### Importing Bank Statements
-1. Click **Import CSV**
-2. Select user and bank profile (HDFC, ICICI, SBI, IPKO, Millennium, Alior, Revolut, etc.)
-3. Upload statement CSV
-4. Review auto-categorized transactions and confirm import (the learning system saves updated category mappings)
+1. Open **Transactions → Import file**, choose the user, the bank profile and the currency, then upload the file.
+2. Review the proposed rows. Every row can be changed before saving:
+   - **Income** → choose an income source.
+   - **Expense** → choose an expense category (ID 13 is *Money Transfer*).
+   - **Investment** → choose **Stock** or **Mutual fund**, pick an existing instrument, then enter the price per unit and quantity. These fields are mandatory; the quantity is prefilled from the amount and the instrument's last known price.
+3. Click **Confirm & Import**. Valid rows are saved immediately. If any investment row is incomplete, the valid rows are still saved and only the failed rows return to the review table with their error message — fix them and confirm again.
+4. Changing a category/source teaches the rule engine for future imports.
+
+**Supported Indian formats**
+- **HDFC `.txt`** — the fixed-width statement with wrapped narration lines. The parser stops at the statement summary/footer and ignores the generated-on line; thousands separators and `DD/MM/YY` dates are handled.
+- **Axis Bank `.csv`** — the export with a 19-line address preamble and a disclaimer after the transactions. The parser finds the real `Tran Date,CHQNO,PARTICULARS,DR,CR,BAL,SOL` header and stops at the disclaimer.
+
+Proposed classification (always reviewable):
+- Broker and fund debits (`Zerodha`, `Groww`, `KotakMF`, `CAMS`) → **Investment**.
+- Interest (`Int.Pd`) and family credits (`/family`) → **Income**.
+- `IMPS/P2A`, `UPI/P2A`, `NEFT/MB` debits → **Expense** with the *Money Transfer* category.
+- Everything else → **Expense** (Misc unless a learned rule matches).
+
+Money you send from Poland to India is still recorded as you asked: an expense on the Polish side and an income when it lands in India. There is no separate transfer object or transfer wizard.
+
+**Duplicate protection**: each imported row stores a fingerprint (`bank + date + amount + direction + description + reference`) on the saved income/expense/investment row. Re-uploading the same statement returns the rows as “Already imported from this statement” instead of creating duplicates.
 
 ### Analytics & Rebalancing
 - **Dashboard**: Net worth trend, asset allocation pie charts, recent activity

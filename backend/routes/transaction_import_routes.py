@@ -2,7 +2,7 @@ from fastapi import APIRouter, UploadFile, File, Form, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from backend.configurations.bank_config import BANK_MAPPINGS
-from backend.schemas.import_schema import ImportConfirmRequest
+from backend.schemas.import_schema import ImportConfirmRequest, ImportConfirmResponse
 from backend.services.auth import get_data_scope
 from backend.services.db_services import get_db
 from backend.services.transaction_import_service import (
@@ -22,7 +22,8 @@ def get_supported_banks():
 async def preview_transactions(
         bank_name: str = Form(...), currency: str = Form(...), file: UploadFile = File(...)
 ):
-    if not (file.filename.endswith(".csv") or file.filename.endswith(".txt")):
+    suffix = (file.filename or "").lower()
+    if not (suffix.endswith(".csv") or suffix.endswith(".txt")):
         raise HTTPException(
             status_code=400, detail="Invalid file type. Please upload a CSV or TXT file."
         )
@@ -40,7 +41,7 @@ async def preview_transactions(
         )
 
 
-@router.post("/confirm")
+@router.post("/confirm", response_model=ImportConfirmResponse)
 async def confirm_transactions(
         data: ImportConfirmRequest, db: Session = Depends(get_db), scope: list[int] = Depends(get_data_scope)
 ):
@@ -50,7 +51,7 @@ async def confirm_transactions(
         # Convert to list of dicts for service
         txns_dict = [t.dict() for t in data.transactions]
 
-        result = confirm_import_and_learn(db, data.user_id, txns_dict)
+        result = confirm_import_and_learn(db, data.user_id, txns_dict, data.bank_name)
         return result
     except Exception as e:
         raise HTTPException(

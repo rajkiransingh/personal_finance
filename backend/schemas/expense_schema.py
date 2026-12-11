@@ -11,7 +11,9 @@ class ExpenseBase(BaseModel):
 
 
 class ExpenseCreate(ExpenseBase):
-    pass
+    import_fingerprint: str | None = None
+    source_bank: str | None = None
+    source_ref: str | None = None
 
 
 class ExpenseUpdate(BaseModel):
