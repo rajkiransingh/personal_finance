@@ -65,7 +65,7 @@ BANK_MAPPINGS = {
 
 CATEGORY_RULES = {
     1: [],
-    2: ["int.pd", "interest paid"],
+    2: [],
     3: [],
     4: [],
     5: [],
@@ -76,7 +76,7 @@ CATEGORY_RULES = {
     10: [],
     11: [],
     12: [],
-    13: ["imps/p2a", "upi/p2a", "bhimcash", "neft/mb/", "transfer"],
+    13: [],
     14: [],
     15: [],
     16: [],
@@ -86,10 +86,10 @@ CATEGORY_RULES = {
 }
 
 INCOME_SOURCE_RULES = {
-    1: ["salary"],
+    1: [],
     2: [],
     3: [],
-    4: ["dividend"],
+    4: [],
     5: [],
     6: [],
     7: [],
@@ -97,8 +97,8 @@ INCOME_SOURCE_RULES = {
     9: [],
     10: [],
     11: [],
-    12: ["zus"],
-    13: ["tax", "refund"],
+    12: [],
+    13: [],
     14: [],
 }
 
@@ -109,13 +109,13 @@ DEFAULT_CATEGORY_ID = 12
 # Keys are investment_category.id (2 = Indian Stock, 5 = Mutual Fund,
 # 8 = US Stocks). The preview must still collect the exact instrument.
 INVESTMENT_RULES = {
-    2: ["zerodha", "niftybees", "stock"],
-    5: ["groww", "cams", "kotakmf", "mutual fund", "sip", "indian clearing corp"],
-    8: ["us stock"],
+    2: [],
+    5: [],
+    8: [],
 }
 
-CREDIT_OVERRIDE_KEYWORDS = ["int.pd", "interest paid"]
-INVESTMENT_OVERRIDE_KEYWORDS = ["kotakmf", "cams"]
+CREDIT_OVERRIDE_KEYWORDS = []
+INVESTMENT_OVERRIDE_KEYWORDS = []
 
 INVESTMENT_DEFAULTS = {
     2: {"investment_type_id": 2, "region_id": 1},
