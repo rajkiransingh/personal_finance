@@ -49,3 +49,10 @@ backend/files/
 
 # Bank Configs
 backend/configurations/bank_config.py
+
+#AI
+.claude
+n8n/
+docker-agent/
+frontend/.hallmark
+skills/
