@@ -50,6 +50,13 @@ backend/files/
 # Bank Configs
 backend/configurations/bank_config.py
 
+# Vendored upstream checkouts (kept outside this repo)
+n8n/
+docker-agent/
+skills/
+.claude/
+frontend/.hallmark/
+
 #AI
 .claude
 n8n/
